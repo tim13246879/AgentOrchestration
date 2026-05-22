@@ -7,13 +7,26 @@ from uuid import uuid4
 
 
 class AgentExecutor:
-    def __init__(self, max_concurrent: int = 5):
+    def __init__(
+        self,
+        max_concurrent: int = 5,
+        max_results: int = 1000,
+        result_ttl_seconds: Optional[float] = None,
+    ):
         self.max_concurrent = max_concurrent
+        self.max_results = max_results
+        self.result_ttl_seconds = result_ttl_seconds
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._active_tasks: Dict[str, asyncio.Task] = {}
         self._results: Dict[str, Any] = {}
+        self._result_stored_at: Dict[str, float] = {}
 
-    async def execute(self, agent_id: str, task: Dict[str, Any], handler: Callable) -> str:
+    async def execute(
+        self,
+        agent_id: str,
+        task: Dict[str, Any],
+        handler: Callable,
+    ) -> str:
         execution_id = str(uuid4())
         async with self._semaphore:
             task_obj = asyncio.create_task(
@@ -22,14 +35,23 @@ class AgentExecutor:
             self._active_tasks[execution_id] = task_obj
             try:
                 result = await task_obj
-                self._results[execution_id] = result
+                self._store_result(execution_id, result)
             except Exception as e:
-                self._results[execution_id] = {"error": str(e)}
+                self._store_result(
+                    execution_id,
+                    {"error": str(e), "timestamp": time.time()},
+                )
             finally:
                 self._active_tasks.pop(execution_id, None)
         return execution_id
 
-    async def _run_execution(self, exec_id: str, agent_id: str, task: Dict, handler: Callable) -> Any:
+    async def _run_execution(
+        self,
+        exec_id: str,
+        agent_id: str,
+        task: Dict,
+        handler: Callable,
+    ) -> Any:
         start = time.time()
         result = await handler(agent_id, task)
         duration = time.time() - start
@@ -43,7 +65,38 @@ class AgentExecutor:
         }
 
     def get_result(self, execution_id: str) -> Optional[Any]:
+        self._prune_expired_results()
         return self._results.get(execution_id)
+
+    def _store_result(self, execution_id: str, result: Any) -> None:
+        self._prune_expired_results()
+
+        if self.max_results <= 0:
+            return
+
+        self._results[execution_id] = result
+        self._result_stored_at[execution_id] = time.monotonic()
+        self._prune_oldest_results()
+
+    def _prune_expired_results(self) -> None:
+        if self.result_ttl_seconds is None:
+            return
+
+        expires_before = time.monotonic() - self.result_ttl_seconds
+        expired_ids = [
+            execution_id
+            for execution_id, stored_at in self._result_stored_at.items()
+            if stored_at <= expires_before
+        ]
+        for execution_id in expired_ids:
+            self._results.pop(execution_id, None)
+            self._result_stored_at.pop(execution_id, None)
+
+    def _prune_oldest_results(self) -> None:
+        while len(self._results) > self.max_results:
+            oldest_id = next(iter(self._results))
+            self._results.pop(oldest_id, None)
+            self._result_stored_at.pop(oldest_id, None)
 
     def cancel(self, execution_id: str) -> bool:
         task = self._active_tasks.get(execution_id)
@@ -56,7 +109,10 @@ class AgentExecutor:
         for task in self._active_tasks.values():
             task.cancel()
         if self._active_tasks:
-            await asyncio.gather(*self._active_tasks.values(), return_exceptions=True)
+            await asyncio.gather(
+                *self._active_tasks.values(),
+                return_exceptions=True,
+            )
 
 # 2019-01-31T14:19:34 update
 
